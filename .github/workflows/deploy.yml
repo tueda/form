@@ -1,4 +1,4 @@
-name: Test static MPFR on Windows
+name: Verify the Windows distribution
 
 on:
   push:
@@ -6,44 +6,135 @@ on:
       - temp/fix/windows/github.com/msys2/MINGW-packages/pull/34328
   workflow_dispatch:
 
+env:
+  FORM_IGNORE_DEPRECATION: 1
+
 jobs:
-  test-mpfr:
+  build-src:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-build
+      - run: make distdir="$DISTNAME" dist-gzip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: src
+          path: '*.tar.gz'
+          if-no-files-found: error
+
+  verify-windows:
+    needs: build-src
     runs-on: windows-2022
+    outputs:
+      build: ${{ steps.build.outcome }}
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/actions
           sparse-checkout-cone-mode: false
-
+      - uses: actions/download-artifact@v8
+        with:
+          name: src
       - uses: ./.github/actions/setup-build
         with:
-          features: form msys2 deploy noflint noconfigure noruby nozlib nozstd
+          features: form tform msys2 deploy
 
-      - name: Link and run a static MPFR program
-        shell: msys2 {0}
+      - name: Build FORM and TFORM
+        id: build
+        run: make -j 4 V=0 LDFLAGS="$LDFLAGS -Wl,-Map,%.map"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: form-windows-2022
+          path: sources/form.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tform-windows-2022
+          path: sources/tform.exe
+          if-no-files-found: error
+
+      - name: Check the archives selected by each link
         run: |
           set -eo pipefail
-          cat >probe.c <<'EOF'
-          #include <mpfr.h>
+          for bin in form tform; do
+            loads=$(sed -n 's/^LOAD //p' "sources/$bin.exe.map" | tr '\\' '/' | tr -d '\r')
+            for archive in lib/flint/lib/libflint.a lib/windows-static/lib/{libmpfr.a,libgmp.a}; do
+              selected=$(grep -F "/${archive##*/}" <<< "$loads" | sort -u)
+              echo "$bin.exe: $selected"
+              [[ "$archive" -ef "$(cygpath -u "$selected")" ]]
+            done
+          done
 
-          int main(void)
-          {
-              mpfr_t x;
-              mpfr_init2(x, 64);
-              mpfr_set_ui(x, 7, MPFR_RNDN);
-              mpfr_mul(x, x, x, MPFR_RNDN);
-              int result = mpfr_cmp_ui(x, 49);
-              mpfr_clear(x);
-              return result != 0;
-          }
-          EOF
-          read -r -a cppflags <<< "$CPPFLAGS"
-          gcc "${cppflags[@]}" -static -Wl,-t -o probe.exe probe.c \
-            "$PWD/lib/windows-static/lib/libmpfr.a" "$MINGW_PREFIX/lib/libgmp.a"
-          ./probe.exe
-          imports=$(objdump -p probe.exe | grep -i 'DLL Name:')
-          echo "$imports"
-          if grep -Eiq 'DLL Name:.*(gmp|mpfr|flint).*\.dll' <<< "$imports"; then
-            echo 'Unexpected GMP, MPFR or FLINT DLL import' >&2
-            exit 1
-          fi
+      - name: Test FORM and TFORM
+        id: test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -e
+          failed=0
+          for bin in form tform; do
+            echo "Testing $bin.exe"
+            log="$bin-tests.log"
+            make -C check check TEST_BINS="../sources/$bin.exe" >"$log" 2>&1 || failed=1
+            grep -m 10 -E 'Failure:|Error:|^[0-9]+ tests,' "$log" || tail -n 15 "$log"
+            grep -Ei "^Check .*[/\\\\]$bin\\.exe[[:space:]]*$" "$log" || failed=1
+            grep -Eq '^[1-9][0-9]* tests, [1-9][0-9]* assertions, 0 failures, 0 errors' "$log" || failed=1
+          done
+          exit "$failed"
+
+      - name: Upload test logs on failure
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-test-logs
+          path: '*-tests.log'
+          if-no-files-found: error
+
+  verify-zip:
+    needs: verify-windows
+    if: ${{ !cancelled() && needs.verify-windows.outputs.build == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Package the Windows executables and check their imports
+        shell: bash
+        run: |
+          set -eo pipefail
+          distname=$(basename artifacts/src/*.tar.gz .tar.gz)
+          pkgname=$distname-x86_64-windows
+          mkdir "$pkgname" dist
+          mv artifacts/*-windows-2022/*form.exe "$pkgname"/
+          chmod +x "$pkgname"/*form*
+          zip -9 "dist/$pkgname.zip" "$pkgname"/*
+
+          unzip -Z1 "dist/$pkgname.zip" | LC_ALL=C sort >zip-contents.txt
+          printf '%s\n' "$pkgname/form.exe" "$pkgname/tform.exe" | diff -u - zip-contents.txt
+          unzip -q "dist/$pkgname.zip" -d unpacked
+          failed=0
+          for bin in form tform; do
+            exe="unpacked/$pkgname/$bin.exe"
+            cmp "$pkgname/$bin.exe" "$exe"
+            imports=$(objdump -p "$exe" | grep -i 'DLL Name:')
+            echo "$bin.exe"
+            echo "$imports"
+            if grep -Eiq 'DLL Name:.*(gmp|mpfr|flint).*\.dll' <<< "$imports"; then
+              echo "Unexpected DLL import in $bin.exe" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - uses: actions/upload-artifact@v7
+        if: success() && needs.verify-windows.result == 'success'
+        with:
+          name: windows-distribution
+          path: 'dist/*-x86_64-windows.zip'
+          if-no-files-found: error

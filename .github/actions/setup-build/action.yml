@@ -487,6 +487,36 @@ runs:
         gmp_package=$(pacman -Q "${MINGW_PACKAGE_PREFIX}-gmp")
         echo "flint_cache_suffix=-deploy-static-v1-gmp${gmp_package##* }-mpfr$version" >>"$GITHUB_OUTPUT"
 
+    - name: Link and run a static MPFR program
+      if: steps.static-mpfr.outcome == 'success'
+      shell: msys2 {0}
+      run: |
+        set -eo pipefail
+        cat >probe.c <<'EOF'
+        #include <mpfr.h>
+
+        int main(void)
+        {
+            mpfr_t x;
+            mpfr_init2(x, 64);
+            mpfr_set_ui(x, 7, MPFR_RNDN);
+            mpfr_mul(x, x, x, MPFR_RNDN);
+            int result = mpfr_cmp_ui(x, 49);
+            mpfr_clear(x);
+            return result != 0;
+        }
+        EOF
+        read -r -a cppflags <<< "${CPPFLAGS:?}"
+        gcc "${cppflags[@]}" -static -Wl,-t -o probe.exe probe.c \
+          "$PWD/lib/windows-static/lib/libmpfr.a" "$MINGW_PREFIX/lib/libgmp.a"
+        ./probe.exe
+        imports=$(objdump -p probe.exe | grep -i 'DLL Name:')
+        echo "$imports"
+        if grep -Eiq 'DLL Name:.*(gmp|mpfr|flint).*\.dll' <<< "$imports"; then
+          echo 'Unexpected GMP, MPFR or FLINT DLL import' >&2
+          exit 1
+        fi
+
     - name: Cache FLINT
       id: cache-flint
       if: steps.setup.outputs.build_flint == 'true'
