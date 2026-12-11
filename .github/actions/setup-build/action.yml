@@ -453,6 +453,40 @@ runs:
           ${{ steps.setup.outputs.zlib == 'true' && 'mingw-w64-clang-aarch64-zlib' || '' }}
           ${{ steps.setup.outputs.zstd == 'true' && 'mingw-w64-clang-aarch64-zstd' || '' }}
 
+    - name: Build static MPFR for the Windows distribution
+      id: static-mpfr
+      if: >-
+        runner.os == 'Windows' && runner.arch == 'X64' && steps.setup.outputs.msys2 == 'true'
+        && steps.setup.outputs.deploy == 'true' && steps.setup.outputs.mpfr == 'true'
+      shell: msys2 {0}
+      run: |
+        set -e
+        prefix="$PWD/lib/windows-static"
+        mkdir -p "$prefix/include" "$prefix/lib" build/mpfr
+        # Keep the static GMP archive ahead of the import library during configure.
+        cp "$MINGW_PREFIX/include/gmp.h" "$prefix/include/"
+        cp "$MINGW_PREFIX/lib/libgmp.a" "$prefix/lib/"
+        export CPPFLAGS="-DGMP_STATICLIB -I$prefix/include${CPPFLAGS:+ $CPPFLAGS}"
+        export LDFLAGS="-L$prefix/lib${LDFLAGS:+ $LDFLAGS}"
+
+        # MSYS2's MPFR 4.2.2-4 archive was compiled with GMP DLL imports.
+        cd build/mpfr
+        version=4.2.2
+        tarball="mpfr-$version.tar.xz"
+        curl --fail --location --silent --show-error --output "$tarball" "https://ftp.gnu.org/gnu/mpfr/$tarball"
+        echo "b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01  $tarball" | sha256sum -c -
+        tar -xf "$tarball"
+        cd "mpfr-$version"
+        ./configure --host="$(gcc -dumpmachine)" --prefix="$prefix" --with-gmp="$prefix" --enable-static --disable-shared
+        make -C src -j 4
+        make -C src install
+
+        # Use the same headers and archives when compiling FLINT and FORM.
+        echo "CPPFLAGS=$CPPFLAGS" >>"$GITHUB_ENV"
+        echo "LDFLAGS=$LDFLAGS" >>"$GITHUB_ENV"
+        gmp_package=$(pacman -Q "${MINGW_PACKAGE_PREFIX}-gmp")
+        echo "flint_cache_suffix=-deploy-static-v1-gmp${gmp_package##* }-mpfr$version" >>"$GITHUB_OUTPUT"
+
     - name: Cache FLINT
       id: cache-flint
       if: steps.setup.outputs.build_flint == 'true'
@@ -461,10 +495,8 @@ runs:
         path: lib/flint
         # Here, we set a conservative cache key so that the cache is not reused
         # when the version or environment changes even slightly.
-        key: flint-${{ inputs.flint_version }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.image_key }}
+        key: flint-${{ inputs.flint_version }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup.outputs.image_key }}${{ steps.static-mpfr.outputs.flint_cache_suffix }}
 
-    # Note that we always set --enable-static so that release and non-release
-    # builds can share the same cache.
     - name: Build FLINT unless cached
       if: steps.setup.outputs.build_flint == 'true' && steps.cache-flint.outputs.cache-hit != 'true'
       shell: ${{ steps.setup.outputs.msys2 == 'true' && 'msys2 {0}' || 'bash' }}
@@ -477,7 +509,11 @@ runs:
         tar -xf "flint-${{ inputs.flint_version }}.tar.gz"
         rm "flint-${{ inputs.flint_version }}.tar.gz"
         cd "flint-${{ inputs.flint_version }}"
-        ./configure --prefix="${{ github.workspace }}/lib/flint" --host="$(gcc -dumpmachine)" --enable-static
+        args=(--enable-static)
+        if [[ "${{ steps.static-mpfr.outcome }}" == success ]]; then
+          args+=(--disable-shared)
+        fi
+        ./configure --prefix="${{ github.workspace }}/lib/flint" --host="$(gcc -dumpmachine)" "${args[@]}"
         make -j 4
         make install
 
@@ -490,7 +526,9 @@ runs:
         LIBRARY_PATH="${{ github.workspace }}/lib/flint/lib${LIBRARY_PATH:+":$LIBRARY_PATH"}"
         echo "LIBRARY_PATH=$LIBRARY_PATH" >>"$GITHUB_ENV"
         if ${{ steps.setup.outputs.deploy }}; then
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
+          if [[ "${{ steps.static-mpfr.outcome }}" == success ]]; then
+            echo "LDFLAGS=-L$PWD/lib/flint/lib $LDFLAGS" >>"$GITHUB_ENV"
+          elif [[ "${{ runner.os }}" == "macOS" ]]; then
             # For static linking.
             LIBRARY_PATH="${{ github.workspace }}/static-lib:$LIBRARY_PATH"
             echo "LIBRARY_PATH=$LIBRARY_PATH" >>"$GITHUB_ENV"
