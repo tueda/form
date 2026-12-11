@@ -1,340 +1,49 @@
-name: Deploy
+name: Test static MPFR on Windows
 
 on:
   push:
-  pull_request:
+    branches:
+      - temp/fix/windows/github.com/msys2/MINGW-packages/pull/34328
   workflow_dispatch:
 
-env:
-  FORM_IGNORE_DEPRECATION: 1
-
 jobs:
-  # Generate the tarball distribution, e.g., "form-v4.2.1.tar.gz" for v4.2.1.
-  # The tarball will be tested in the following "build-bin" job.
-  build-src:
-    name: Build tarball distribution
-    runs-on: ubuntu-latest
+  test-mpfr:
+    runs-on: windows-2022
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0  # ensures a reachable tag
-
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-
-      - name: Build tarball distribution
-        run: |
-          distname="${{ env.DISTNAME }}"
-          echo "distname=$distname" >>"$GITHUB_ENV"
-          make distdir="$distname" dist-gzip
-
-      - name: Print tarball information
-        run: |
-          ls -l "$distname.tar.gz"
-          file "$distname.tar.gz"
-          tar -tf "$distname.tar.gz"
-
-      - name: Upload tarball as artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: src
-          path: '*.tar.gz'
-          if-no-files-found: error
-
-  # Build executables from the tarball distribution (w/o the Git repository).
-  # The executables must not be too optimized for the build machine and must be
-  # statically linked in such a way that they are suitable for binary distributions.
-  build-bin:
-    name: Build ${{ matrix.bin }} on ${{ matrix.os }}
-    needs: build-src
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: ${{ matrix.shell }} {0}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, shell: bash, bin: form}
-          - {os: ubuntu-24.04, shell: bash, bin: tform}
-          # To maximize compatibility, we build executables on the oldest
-          # platforms available.
-          - {os: ubuntu-24.04-arm, shell: bash, bin: form}
-          - {os: ubuntu-24.04-arm, shell: bash, bin: tform}
-          - {os: macos-15-intel, shell: bash, bin: form}
-          - {os: macos-15-intel, shell: bash, bin: tform}
-          - {os: macos-15, shell: bash, bin: form}
-          - {os: macos-15, shell: bash, bin: tform}
-          # NOTE: Windows native executables may have some problems.
-          # Unfortunately, "allow-failure" is not available on GitHub Actions
-          # (https://github.com/actions/toolkit/issues/399).
-          # We have to use "continue-on-error", instead.
-          - {os: windows-2022, shell: msys2, bin: form}
-          - {os: windows-2022, shell: msys2, bin: tform}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           sparse-checkout: .github/actions
           sparse-checkout-cone-mode: false
 
-      - name: Download tarball
-        uses: actions/download-artifact@v8
+      - uses: ./.github/actions/setup-build
         with:
-          name: src
+          features: form msys2 deploy noflint noconfigure noruby nozlib nozstd
 
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-        with:
-          features: ${{ matrix.bin }} ${{ matrix.shell }} deploy
-
-      - name: Build
-        id: build
-        continue-on-error: ${{ runner.os == 'Windows' }}
-        run: make -j 4
-
-      - name: Test
-        if: steps.build.outcome == 'success' && steps.build.conclusion == 'success'
-        continue-on-error: ${{ runner.os == 'Windows' }}
-        run: make check
-
-      - name: Print executable information
-        id: check-portability
-        if: steps.build.outcome == 'success' && steps.build.conclusion == 'success'
-        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Link and run a static MPFR program
+        shell: msys2 {0}
         run: |
-          binname=${{ matrix.bin }}
-          if [ "${{ runner.os }}" == "Windows" ]; then
-            binname=$binname.exe
-          fi
-          ls -l "sources/$binname"
-          file "sources/$binname"
-          if [ "${{ runner.os }}" == "macOS" ]; then
-            otool -L "sources/$binname"
-            # Check if brewed/built libraries are statically linked.
-            if otool -L "sources/$binname" | grep -Eq '/usr/local/opt/|/opt/homebrew/opt/|/form/form/lib/'; then
-              echo 'Error: unexpected dependency on shared libraries' >&2
-              exit 1
-            fi
-          fi
-          if [ "${{ runner.os }}" == "Windows" ]; then
-            ldd "sources/$binname"
-            # Check if MSYS2/built DLLs are not linked.
-            if ldd "sources/$binname" | grep -Eq 'msys|mingw|/form/form/lib/'; then
-              echo 'Error: unexpected dependency on DLLs' >&2
-              exit 1
-            fi
-          fi
-          ./sources/$binname -vv
+          set -eo pipefail
+          cat >probe.c <<'EOF'
+          #include <mpfr.h>
 
-      - name: Upload binary as artifact
-        if: steps.check-portability.outcome == 'success' && steps.check-portability.conclusion == 'success'
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.bin }}-${{ matrix.os }}
-          path: |
-            sources/${{ matrix.bin }}
-            sources/${{ matrix.bin }}.exe
-          if-no-files-found: error
-
-  # Generate the PDF reference manual, e.g., "form-4.2.1-manual.pdf" for v4.2.1.
-  build-doc-pdf:
-    name: Build PDF document
-    needs: build-src
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/actions
-          sparse-checkout-cone-mode: false
-
-      - name: Download tarball
-        uses: actions/download-artifact@v8
-        with:
-          name: src
-
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-        with:
-          features: latex
-
-      - name: Build PDF file
-        run: |
-          distname="${{ env.DISTNAME }}-manual"
-          echo "distname=$distname" >>"$GITHUB_ENV"
-          make pdf
-          mv doc/manual/manual.pdf "$distname.pdf"
-
-      - name: Print document information
-        run: |
-          ls -l "$distname.pdf"
-          file "$distname.pdf"
-
-      - name: Upload document as artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: doc-pdf
-          path: '*.pdf'
-          if-no-files-found: error
-
-  # Generate the HTML reference manual packed as, e.g.,
-  # "form-4.2.1-manual-html.tar.gz" for v4.2.1.
-  build-doc-html:
-    name: Build HTML document
-    needs: build-src
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/actions
-          sparse-checkout-cone-mode: false
-
-      - name: Download tarball
-        uses: actions/download-artifact@v8
-        with:
-          name: src
-
-      - name: Set up build
-        uses: ./.github/actions/setup-build
-        with:
-          features: latex2html
-
-      - name: Build HTML files
-        run: |
-          distname="${{ env.DISTNAME }}-manual-html"
-          echo "distname=$distname" >>"$GITHUB_ENV"
-          make -C doc/manual latex2html
-          (
-            cd doc/manual/manual
-            rm -f images.aux images.idx images.log images.pdf images.pl images.tex internals.pl labels.pl WARNINGS
-            # Print generated files.
-            ls -A -C
-            # Check if there are no unexpected files.
-            shopt -s nullglob
-            for f in * .*; do
-              case "$f" in
-                index.html|manual.html|manual.css|img*.svg)
-                  ;;
-                *)
-                  echo "Error: unexpected file: $f" >&2
-                  exit 1
-                  ;;
-              esac
-            done
-          )
-          mv doc/manual/manual "$distname"
-          tar -c "$distname"/* | gzip -c -9 > "$distname.tar.gz"
-
-      - name: Print file information
-        run: |
-          ls -l "$distname.tar.gz"
-          file "$distname.tar.gz"
-          tar -tf "$distname.tar.gz"
-
-      - name: Upload file as artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: doc-html
-          path: '*.tar.gz'
-          if-no-files-found: error
-
-  # Prepare binaries to be published in GitHub Releases.
-  # They will be actually delivered when the commit has a tag
-  # starting with "v" (e.g., v4.2.1).
-  publish-binaries:
-    name: Publish binaries to GitHub Releases
-    needs:
-      - build-src
-      - build-bin
-      - build-doc-pdf
-      - build-doc-html
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-
-      - name: Print all artifacts
-        run: ls -l -R artifacts
-
-      - name: Prepare distributions
-        run: |
-          distname=$(basename artifacts/src/*.tar.gz .tar.gz)
-          mkdir dist
-          mv artifacts/src/*.tar.gz dist/
-          mv artifacts/doc-html/*.tar.gz dist/
-          mv artifacts/doc-pdf/*.pdf dist/
-          make_tar_gz() {
-            if compgen -G "artifacts/$2" >/dev/null; then
-              pkgname=$distname-$1
-              mkdir "$pkgname"
-              mv artifacts/$2 "$pkgname"/
-              chmod +x "$pkgname"/*form*
-              tar -c "$pkgname"/* | gzip -c -9 >"dist/$pkgname.tar.gz"
-              rm -rf "$pkgname"
-            fi
-          }
-          make_zip() {
-            if compgen -G "artifacts/$2" >/dev/null; then
-              pkgname=$distname-$1
-              mkdir "$pkgname"
-              mv artifacts/$2 "$pkgname"/
-              chmod +x "$pkgname"/*form*
-              zip -9 "dist/$pkgname.zip" "$pkgname"/*
-              rm -rf "$pkgname"
-            fi
-          }
-          make_tar_gz x86_64-linux '*-ubuntu-24.04/*form'
-          make_tar_gz arm64-linux '*-ubuntu-24.04-arm/*form'
-          make_tar_gz x86_64-osx '*-macos-15-intel/*form'
-          make_tar_gz arm64-osx '*-macos-15/*form'
-          make_zip x86_64-windows '*-windows-2022/*form.exe'
-
-      - name: Summarize the distributions
-        run: |
-          expected_count=8
-          actual_count=$(find dist -type f | wc -l)
-
+          int main(void)
           {
-            echo "Number of files: $actual_count"
-            echo
-            echo '| File Name | Size (bytes) |'
-            echo '| --- | ---: |'
-            find dist -type f -printf "| %f | %s |\n"
-          } >>"$GITHUB_STEP_SUMMARY"
-
-          if [[ $actual_count -ne $expected_count ]]; then
-            echo "Error: expected $expected_count files, but found $actual_count." >&2
+              mpfr_t x;
+              mpfr_init2(x, 64);
+              mpfr_set_ui(x, 7, MPFR_RNDN);
+              mpfr_mul(x, x, x, MPFR_RNDN);
+              int result = mpfr_cmp_ui(x, 49);
+              mpfr_clear(x);
+              return result != 0;
+          }
+          EOF
+          read -r -a cppflags <<< "$CPPFLAGS"
+          gcc "${cppflags[@]}" -static -Wl,-t -o probe.exe probe.c \
+            "$PWD/lib/windows-static/lib/libmpfr.a" "$MINGW_PREFIX/lib/libgmp.a"
+          ./probe.exe
+          imports=$(objdump -p probe.exe | grep -i 'DLL Name:')
+          echo "$imports"
+          if grep -Eiq 'DLL Name:.*(gmp|mpfr|flint).*\.dll' <<< "$imports"; then
+            echo 'Unexpected GMP, MPFR or FLINT DLL import' >&2
             exit 1
           fi
-
-      # Upload the distributions as an artifact, regardless of whether
-      # the commit has a versioning tag. This makes checking and debugging easy.
-      - name: Upload distributions as artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: dist
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.pdf
-          if-no-files-found: error
-
-      # To prevent the distribution of Windows binaries, uncomment the following lines.
-      # - name: Delete Windows binaries
-      #   run: rm -fv dist/*windows*
-
-      # Publish the distributions to GitHub Releases, only if the commit has
-      # a versioning tag.
-      - name: Publish distributions
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3.0.4
-        with:
-          files: |
-            dist/*.tar.gz
-            dist/*.zip
-            dist/*.pdf
